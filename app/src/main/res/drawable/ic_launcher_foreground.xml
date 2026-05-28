@@ -1,0 +1,20 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="30"
+        android:translateY="30">
+        <!-- Centered Flashlight Icon -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M14,4v6h20V4H14z M34,44H14V26c0,-4.42 3.58,-8 8,-8h4c4.42,0 8,3.58 8,8V44z M18,22v4h12v-4H18z" />
+        <!-- Motion lines for the "Chop" -->
+        <path
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="3"
+            android:strokeLineCap="round"
+            android:pathData="M4,16l6,6 M44,16l-6,6 M4,32l6,-6 M44,32l-6,-6" />
+    </group>
+</vector>
