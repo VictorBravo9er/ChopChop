@@ -9,15 +9,17 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraManager
-import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
- * FlashlightService: Monitors accelerometer and gyroscope to detect the "Chop-Chop" gesture.
+ * FlashlightService: Monitors sensors for the "Chop-Chop" gesture.
+ * Signature: Side-to-side linear motion (X/Z) + Wrist pivot (Rotation).
  * Licensed under MIT License.
  */
 class FlashlightService : Service(), SensorEventListener {
@@ -35,24 +37,16 @@ class FlashlightService : Service(), SensorEventListener {
     private var spikeCount = 0
     private var lastGestureToggleTime: Long = 0
     
-    // Rotational State
-    private var currentGyroY = 0f 
+    // Rotational State (Gyroscope)
     private var currentGyroX = 0f 
-
-    // Calibration State
-    private var isCalibrating = false
-    private var isVolumeButtonPressed = false
-    private var maxNoiseObserved = 0f
-    private var gesturePeaks = mutableListOf<Float>()
-    private var lastBroadcastTime = 0L
-    private var calibrationGestureCount = 0
+    private var currentGyroY = 0f 
+    private var currentGyroZ = 0f 
 
     // Configurable Thresholds
     private var chopThreshold = 25.0f 
     private val windowMin = 150L      
-    private val windowMax = 800L      
+    private val windowMax = 1000L      
     private val cooldown = 1000L      
-    private val twistVetoThreshold = 6.0f 
 
     companion object {
         private const val TAG = "FlashlightService"
@@ -63,14 +57,7 @@ class FlashlightService : Service(), SensorEventListener {
         
         const val ACTION_STOP = "com.victor.flash.chop_chop.STOP"
         const val ACTION_UPDATE_SENSITIVITY = "com.victor.flash.chop_chop.UPDATE_SENSITIVITY"
-        const val ACTION_START_CALIBRATION = "com.victor.flash.chop_chop.START_CALIBRATION"
-        const val ACTION_FINISH_CALIBRATION = "com.victor.flash.chop_chop.FINISH_CALIBRATION"
-        const val ACTION_VOLUME_BUTTON_EVENT = "com.victor.flash.chop_chop.VOLUME_BUTTON_EVENT"
         const val EXTRA_SENSITIVITY = "extra_sensitivity"
-        const val EXTRA_IS_PRESSED = "extra_is_pressed"
-        const val CALIBRATION_RESULT_BROADCAST = "com.victor.flash.chop_chop.CALIBRATION_RESULT"
-        const val EXTRA_CALIBRATED_THRESHOLD = "extra_calibrated_threshold"
-        const val EXTRA_GESTURE_COUNT = "extra_gesture_count"
     }
 
     override fun onCreate() {
@@ -78,10 +65,11 @@ class FlashlightService : Service(), SensorEventListener {
         Log.i(TAG, "Service Created")
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         cameraManager = getSystemService(CAMERA_SERVICE) as CameraManager
-        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         
+        // Load threshold from persistence
         chopThreshold = prefs.getFloat(KEY_THRESHOLD, 25.0f)
-        Log.d(TAG, "Loaded threshold: $chopThreshold")
+        Log.d(TAG, "Initialized with threshold: $chopThreshold")
         
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) 
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -91,18 +79,21 @@ class FlashlightService : Service(), SensorEventListener {
 
         try {
             cameraId = cameraManager.cameraIdList.find { id ->
-                cameraManager.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                cameraManager.getCameraCharacteristics(id)[android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE] == true
             } ?: cameraManager.cameraIdList.firstOrNull()
 
-            cameraManager.registerTorchCallback(object : CameraManager.TorchCallback() {
-                override fun onTorchModeChanged(id: String, enabled: Boolean) {
-                    super.onTorchModeChanged(id, enabled)
-                    if (id == cameraId) {
-                        isFlashOn = enabled
-                        Log.v(TAG, "Hardware Torch State: $isFlashOn")
+            cameraManager.registerTorchCallback(
+                object : CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(id: String, enabled: Boolean) {
+                        super.onTorchModeChanged(id, enabled)
+                        if (id == cameraId) {
+                            isFlashOn = enabled
+                            Log.v(TAG, "Hardware Torch State: $isFlashOn")
+                        }
                     }
-                }
-            }, null)
+                },
+                null,
+            )
         } catch (e: CameraAccessException) {
             Log.e(TAG, "Camera Access Exception", e)
         }
@@ -111,14 +102,8 @@ class FlashlightService : Service(), SensorEventListener {
     }
 
     private fun registerSensors() {
-        accelSensor?.let { 
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-            Log.d(TAG, "Registered Accel: ${it.name}")
-        }
-        gyroSensor?.let { 
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-            Log.d(TAG, "Registered Gyro: ${it.name}")
-        }
+        accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,7 +112,6 @@ class FlashlightService : Service(), SensorEventListener {
         when (intent?.action) {
             ACTION_STOP -> {
                 Log.i(TAG, "Stop Action Received")
-                if (isCalibrating) finalizeCalibration()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -135,29 +119,8 @@ class FlashlightService : Service(), SensorEventListener {
                 val newThreshold = intent.getFloatExtra(EXTRA_SENSITIVITY, 25.0f)
                 chopThreshold = newThreshold
                 prefs.edit { putFloat(KEY_THRESHOLD, newThreshold) }
-                Log.d(TAG, "Threshold manually updated: $chopThreshold")
-            }
-            ACTION_START_CALIBRATION -> {
-                isCalibrating = true
-                maxNoiseObserved = 0f
-                gesturePeaks.clear()
-                calibrationGestureCount = 0
-                Log.i(TAG, "Calibration Mode Engaged")
-                startAsForeground()
-            }
-            ACTION_FINISH_CALIBRATION -> {
-                if (isCalibrating) {
-                    Log.i(TAG, "Calibration Finished by User")
-                    finalizeCalibration()
-                }
-            }
-            ACTION_VOLUME_BUTTON_EVENT -> {
-                val isPressed = intent.getBooleanExtra(EXTRA_IS_PRESSED, false)
-                if (!isPressed && isVolumeButtonPressed) {
-                    calibrationGestureCount++
-                    Log.d(TAG, "Gesture #$calibrationGestureCount recorded")
-                }
-                isVolumeButtonPressed = isPressed
+                Log.d(TAG, "Manual threshold updated: $chopThreshold")
+                startAsForeground() // Update notification text
             }
         }
         
@@ -169,12 +132,9 @@ class FlashlightService : Service(), SensorEventListener {
         val stopIntent = Intent(this, FlashlightService::class.java).apply { action = ACTION_STOP }
         val pendingStop = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE)
 
-        val title = if (isCalibrating) "Chop-Chop: Calibrating" else "Chop-Chop: Active"
-        val text = if (isCalibrating) "Hold volume + Chop 3x" else "Listening for gesture..."
-
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(title)
-            .setContentText(text)
+            .setContentTitle("Chop-Chop Active")
+            .setContentText("Sensitivity: ${"%.1f".format(chopThreshold)}")
             .setSmallIcon(R.drawable.ic_flashlight_gesture)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", pendingStop)
             .setOngoing(true)
@@ -182,90 +142,59 @@ class FlashlightService : Service(), SensorEventListener {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
         val currentTime = System.currentTimeMillis()
 
+        // 1. Update Angular Velocity state
         if (event?.sensor?.type == Sensor.TYPE_GYROSCOPE) {
             currentGyroX = abs(event.values[0])
             currentGyroY = abs(event.values[1])
+            currentGyroZ = abs(event.values[2])
             return
         }
 
-        if (event?.sensor?.type == Sensor.TYPE_LINEAR_ACCELERATION || event?.sensor?.type == Sensor.TYPE_ACCELEROMETER) {
+        // 2. Process Linear Acceleration
+        if ((event?.sensor?.type == Sensor.TYPE_LINEAR_ACCELERATION) || (event?.sensor?.type == Sensor.TYPE_ACCELEROMETER)) {
+            val xForce = abs(event.values[0])
             val yForce = abs(event.values[1])
             val zForce = abs(event.values[2])
-            val totalForce = zForce + (yForce * 0.5f)
+            
+            // --- GESTURE SIGNATURE MATCHING ---
+            
+            // A. Linear Force: We capture both side-to-side (X) and front-back (Z) motion
+            val combinedForce = max(xForce, zForce)
+            
+            // B. Walking Veto: Real gesture force must be significantly higher than vertical noise
+            if (combinedForce < (yForce * 1.4f)) return 
 
-            if (isCalibrating) {
-                if (isVolumeButtonPressed) {
-                    if (totalForce > 8f) gesturePeaks.add(totalForce)
-                } else {
-                    if (totalForce > maxNoiseObserved) maxNoiseObserved = totalForce
-                }
-                
-                if (currentTime - lastBroadcastTime > 200) {
-                    val resultIntent = Intent(CALIBRATION_RESULT_BROADCAST).apply {
-                        putExtra(EXTRA_GESTURE_COUNT, calibrationGestureCount)
-                        setPackage(packageName)
-                    }
-                    sendBroadcast(resultIntent)
-                    lastBroadcastTime = currentTime
-                }
-                return
-            }
+            // C. Pivot Validation: Confirm intentional wrist motion
+            // We look for total angular velocity to filter out passive vibration (like pocket noise)
+            val angularMagnitude = sqrt(
+                (currentGyroX * currentGyroX) + (currentGyroY * currentGyroY) + (currentGyroZ * currentGyroZ),
+            )
+            val isHandheldMotion = angularMagnitude > 1.2f
 
-            // --- SIGNATURE DETECTION ---
-            if (currentGyroY > twistVetoThreshold) return 
-            if (zForce < (yForce * 1.5f)) return 
-
-            if (zForce > chopThreshold && currentGyroX > 1.0f) {
+            if ((combinedForce > chopThreshold) && isHandheldMotion) {
                 val timeDiff = currentTime - lastSpikeTime
+                
                 if ((currentTime - lastGestureToggleTime) < cooldown) return
                 if (timeDiff < windowMin) return 
 
-                if (timeDiff in windowMin..windowMax) {
-                    Log.i(TAG, "Gesture Detected! Toggling Flashlight.")
-                    spikeCount++
-                    if (spikeCount >= 2) {
-                        toggleFlashlight()
-                        spikeCount = 0
-                        lastGestureToggleTime = currentTime
-                    }
+                if (timeDiff in (windowMin..windowMax)) {
+                    Log.i(TAG, "Chop Detected! F:${"%.1f".format(combinedForce)} \u03C9:${"%.1f".format(angularMagnitude)}")
+                    toggleFlashlight()
+                    spikeCount = 0
+                    lastGestureToggleTime = currentTime
                 } else {
                     spikeCount = 1
+                    Log.v(TAG, "First spike recorded. Waiting for second...")
                 }
                 lastSpikeTime = currentTime
             }
         }
-    }
-
-    private fun finalizeCalibration() {
-        isCalibrating = false
-        val finalThreshold = if (gesturePeaks.isEmpty()) {
-            25.0f
-        } else {
-            val avgGestureStrength = gesturePeaks.average().toFloat()
-            val recommended = (maxNoiseObserved + avgGestureStrength) / 2f
-            recommended.coerceIn(15f, 45f)
-        }
-        
-        chopThreshold = finalThreshold
-        prefs.edit { putFloat(KEY_THRESHOLD, finalThreshold) }
-        Log.i(TAG, "Calibration finalized. New threshold: $finalThreshold")
-
-        val intent = Intent(CALIBRATION_RESULT_BROADCAST).apply {
-            putExtra(EXTRA_CALIBRATED_THRESHOLD, finalThreshold)
-            setPackage(packageName)
-        }
-        sendBroadcast(intent)
-        startAsForeground() 
     }
 
     private fun toggleFlashlight() {
@@ -291,10 +220,8 @@ class FlashlightService : Service(), SensorEventListener {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(CHANNEL_ID, "Gesture Service", NotificationManager.IMPORTANCE_LOW)
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
-        }
+        val channel = NotificationChannel(CHANNEL_ID, "Gesture Service", NotificationManager.IMPORTANCE_LOW)
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
     }
 }
